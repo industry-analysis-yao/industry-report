@@ -63,6 +63,12 @@ def scope_reason(item):
         return None
     title = item.get('title', '')
     body = item.get('source_excerpt') or item.get('summary', '')
+    if re.search(r'\bmarket\b.{0,60}\b(?:toward|through|to|by)\s+20\d\d\b', title, re.I):
+        return 'market_report_spam'
+    if re.search(r'\b(?:celebrat\w*|marks?)\s+\d+\s+years\b|建物さんぽ|ふるさと納税|絵画コンテスト', title, re.I):
+        return 'retrospective_or_promotion'
+    if re.search(r'\b(?:about (?:his|her) career|career journey)\b', body[:400], re.I):
+        return 'career_profile'
     scope = classify_scope(title, body, item.get('company', ''))
     if scope['verdict'] == 'exclude':
         # Keep the existing spam reason stable for downstream validation.
@@ -75,7 +81,10 @@ def scope_reason(item):
     if 'market_report_spam' in flags:
         return 'market_report_spam'
     if item.get('source_kind') == 'manufacturer_official':
-        return None if official_relevance(title, item.get('company', '')) else 'outside_corporate_scope'
+        return None if official_relevance(title, item.get('company', ''), body) else 'outside_corporate_scope'
+    if item.get('source_name') in {'TissueMag', 'Tissue Online North America'} and re.search(
+            r'\btissue (?:lines?|mills?|production|manufacturing|plant|converting|machines?)\b', title, re.I):
+        return None
     return None if relevant else ','.join(flags or ['outside_supply_chain_scope'])
 
 
@@ -146,7 +155,8 @@ def prepare_daily_candidates(data, previous, reference_date, *, published_today=
         frozen = any(item.get('url') == old.get('url') for old in published_today)
         already_reviewed = cached.get('status') == 'accepted' or (
             item.get('score_method') == 'ai' and item.get('impact_analysis'))
-        if not frozen and not already_reviewed and os.environ.get('OPENROUTER_API_KEY') and reviewed < limit:
+        if (not frozen and not already_reviewed and not item.get('free_review_only')
+                and os.environ.get('OPENROUTER_API_KEY') and reviewed < limit):
             reviewed += 1
             item.pop('ai_scope_disagreement', None)
             item.setdefault('source_excerpt', strip_html(item.get('summary', '')))
@@ -206,7 +216,8 @@ def assign_daily_section(item):
     toilet_terms = ('トイレットペーパー', 'toilet paper', 'トイレロール')
     if any(term in text for term in toilet_terms):
         return 'toilet'
-    tissue_terms = ('ティッシュペーパー', 'ティシュ', '箱ティッシュ', 'tissue paper', '家庭紙')
+    tissue_terms = ('ティッシュペーパー', 'ティシュ', '箱ティッシュ', 'tissue paper', '家庭紙',
+                    'tissue line', 'tissue mill', 'tissue manufacturing', 'tissue production')
     if category_id == '⑥' or any(term in text for term in tissue_terms):
         return 'tissue'
     # Categories ① and ② are manufacturer/competitor news. Unknown regular
@@ -244,6 +255,41 @@ def _ngram_containment(left, right, size=3):
     return len(left_grams & right_grams) / min(len(left_grams), len(right_grams))
 
 
+@lru_cache(maxsize=2048)
+def _project_signals(title, lead):
+    """Require several independent anchors before joining translated headlines."""
+    original = unicodedata.normalize('NFKC', title)
+    title = original.lower()
+    text = title + ' ' + unicodedata.normalize('NFKC', lead).lower()
+    stage = next((name for name, pattern in (
+        ('construction', r'着工|起工|開工|开工|破土|breaks? ground|groundbreaking'),
+        ('restart', r'再開|復旧|再稼働|复产|\d+年ぶりに?.{0,8}生産|resum\w+|restart\w*'),
+        ('start', r'稼働開始|が稼働|生産を?開始|投产|(?:begins?|starts?) (?:diaper |tissue |commercial )?production|commissioned'),
+        ('plan', r'計画|構想|计划|\bplans?\b|proposed'),
+        ('stop', r'生産終了|閉鎖|操業停止|停产|shutdown|closes?'),
+    ) if re.search(pattern, title)), '')
+    product = next((name for name, pattern in (
+        ('newsprint', r'新聞用紙|newsprint'),
+        ('diaper', r'おむつ|紙オムツ|diaper|纸尿裤'),
+        ('tissue', r'家庭紙|ティシュ|ティッシュ|tissue|生活用纸'),
+    ) if re.search(pattern, text)), '')
+    # Brand names survive translation, common lowercase vocabulary does not
+    # identify an enterprise. Avoid treating acronyms like TISSUE as names.
+    names = {s.lower() for s in re.findall(r'(?<![A-Za-z])[A-Z][A-Za-z]{3,}', original + ' ' + lead[:120])}
+    names -= set(('tissue paper mill production manufacturing plant industry international joint venture '
+                  'lines plan plans company commercial group project factory saudi arabia china japan vietnam '
+                  'diaper newsprint starts begins construction groundbreaking').split())
+    for key, pattern in [('unicharm', 'ユニ・?チャーム|尤妮佳|unicharm'), ('nipponpaper', '日本製紙|nippon paper'),
+                         ('daio', '大王製紙|daio paper'), ('kao', r'花王|\bkao\b')]:
+        if re.search(pattern, text):
+            names.add(key)
+    sites = set(re.findall(r'[\u4e00-\u9fff]{2,4}工場', text))
+    countries = {key for key, pattern in [('saudi', 'サウジ|saudi|沙特'), ('vietnam', 'ベトナム|vietnam|越南'),
+                                          ('china', '中国|china'), ('japan', '日本国内|in japan')]
+                 if re.search(pattern, text)}
+    return stage, product, names, sites, countries
+
+
 def same_news_story(left, right):
     """Match exact articles and syndicated headlines describing one event."""
     if left.get('event_id') and left.get('event_id') == right.get('event_id'):
@@ -266,6 +312,26 @@ def same_news_story(left, right):
     right_fingerprint = right.get('fingerprint')
     if left_fingerprint and right_fingerprint and left_fingerprint == right_fingerprint:
         return True
+
+    def signals(row):
+        return _project_signals(row.get('title') or '', (row.get('source_excerpt') or row.get('summary') or '')[:260])
+
+    stage, product, names, sites, countries = signals(left)
+    other_stage, other_product, other_names, other_sites, other_countries = signals(right)
+    # Starting alternative production may be reported as a restart at a mill.
+    same_stage = stage == other_stage or ({stage, other_stage} == {'start', 'restart'}
+                                         and '代替' in (left.get('title') or '')
+                                         and '代替' in (right.get('title') or ''))
+    if stage and other_stage and not same_stage and (sites & other_sites or names & other_names):
+        return False
+    if stage and same_stage and product and product == other_product:
+        shared = names & other_names
+        if shared and sites and other_sites and not sites & other_sites:
+            return False
+        if shared and (sites & other_sites or
+                       (countries & other_countries and (len(shared) >= 2 or
+                        shared & {'unicharm', 'nipponpaper', 'daio', 'kao'}))):
+            return True
 
     a = _normalize_story_text(left.get('title'))
     b = _normalize_story_text(right.get('title'))
@@ -906,17 +972,8 @@ def main(data_dir=None, reference_date=None, allow_weekend=False):
     ready, funnel = prepare_daily_candidates(data, previous_digest_items, reference_date,
                                              published_today=published_today)
     print('[FUNNEL] ' + json.dumps({k:v for k,v in funnel.items() if k != 'decisions'}, ensure_ascii=False))
-    # Patents retain their separate processing budget, not the daily-news quota.
-    patent_pending = [it for it in data if it.get('permanent_record')
-                      and not (it.get('score') and it.get('impact_analysis'))
-                      and it.get('fulltext_status') != 'unavailable'
-                      and 'title_only_summary' not in it.get('quality_flags', [])]
-    for item in patent_pending[:10]:
-        if os.environ.get('OPENROUTER_API_KEY'):
-            if not process_item_with_retry(item):
-                item['quality_flags'] = list(set(item.get('quality_flags', []) + ['patent_review_required']))
-        else:
-            apply_fallback(item, reference_date=reference_date)
+    # Patent evidence is reviewed separately. Never send the archive, or
+    # the new patent search results, through the paid news summarizer.
 
     # Keep low-frequency equipment/specialty records for balancing, while the
     # Daily selection is separately limited to five JST calendar dates.

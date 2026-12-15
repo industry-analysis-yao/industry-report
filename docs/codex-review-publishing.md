@@ -19,6 +19,8 @@ APIの本番接続テスト `verify_pipeline.yml` は手動のみ。公開コミ
 - artifactは `work/review-YYYY-MM-DD/` 以下に隔離して展開する。絶対パス・`..`・シンボリックリンクを含む不正なZIP項目を拒否する。`review_manifest.json` の時刻、run ID、commit、workflow結果を確認する。途中失敗した収集を完全な収集と扱わない。
 - artifact内の `YYYY-MM-DD.json` はAPIの推薦案にすぎない。`news_data.json` 内の未採用候補と `selection_audit.json` の除外理由も再点検する。artifact内の `dates_index.json` を公開履歴として扱わず、重複確認にはリモート最新の公開 `data/YYYY-MM-DD.json` を使う。
 - 当日のartifactがない場合、公開データを `python scripts/prepare_review_workspace.py --output work/review-YYYY-MM-DD-free` で新規ディレクトリにコピーし、`python scripts/fetch_news.py --data-dir work/review-YYYY-MM-DD-free` または公開Web検索で補う。ここで有料APIを再実行しない。
+- 企業特許は別添の `patent_review.json` を確認する。confirmed は詳細ページとの照合済み候補で、掲載には原公報の再確認が必要。pending は保留、watch_only は直近5日を過ぎた調査用の記録であり、日報に加えない。ファイルがない場合や complete が false の場合は、検索上限や通信エラーを queries と errors で確認し、該当特許がないと断定しない。
+- by_applicant は企業ごとの候補件数を公報番号単位で示す。表記揺れをまとめているため、原出願人は各明細と公報で確認する。件数は発明数や特許の登録件数を意味しない。
 
 ## Codexが実際に行う査読
 

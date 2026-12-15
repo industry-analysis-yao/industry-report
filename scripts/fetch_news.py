@@ -19,7 +19,6 @@ import json
 import os
 import re
 import sys
-import time
 import unicodedata
 from difflib import SequenceMatcher
 from datetime import datetime, timedelta, timezone
@@ -56,7 +55,7 @@ MAX_ITEMS_PER_QUERY = int(os.getenv("NEWS_MAX_ITEMS_PER_QUERY", "60"))
 MAX_ENRICH_ARTICLES = int(os.getenv("NEWS_MAX_ENRICH_ARTICLES", "240"))
 MAX_PATENTS_TOTAL = int(os.getenv("MAX_PATENTS_TOTAL", "30"))
 HTTP_TIMEOUT_SECONDS = int(os.getenv("NEWS_HTTP_TIMEOUT_SECONDS", "15"))
-EXTRACTION_VERSION = 2
+EXTRACTION_VERSION = 3
 
 # Discovery is broad and multilingual; publication filtering happens later. The
 # ``when:Nd`` clause is appended in build_feed_url(), so Google is asked for
@@ -95,8 +94,7 @@ ACADEMIC_QUERIES = [
     'site:jstage.jst.go.jp (家庭紙 OR 衛生用品 OR 不織布 OR 吸収体)',
 ]
 
-# One broad direct query avoids Google Patents rate limiting and can discover
-# both known competitors and previously unknown assignees.
+# Legacy payload parser for archived imports. Live discovery uses company_patents.
 PATENT_SEARCH_QUERY = (
     '("absorbent article" OR "disposable diaper" OR "sanitary napkin" OR '
     '"tissue paper" OR "wet wipe" OR "absorbent sheet" OR "diaper manufacturing")'
@@ -331,7 +329,11 @@ def assess_relevance(title: str, snippet: str, source_name: str = "", *, academi
     if any(term in subject for term in ('見逃し配信', '再配信', '市場動向セミナー', '助手ロボット', 'ロボット住宅',
                                        'lovot', 'aibo', 'アニマルウェア', '愛玩ロボット', 'ロボホン')):
         return False, ['not_a_manufacturer_or_production_technology_event']
-    if any(term in subject for term in ('薬局', '児童養護施設', '無償提供', '寄贈')) and extract_company(title) == '不明':
+    if re.search(r'建物さんぽ|ふるさと納税|絵画コンテスト|market to 20\d\d\b', subject):
+        return False, ['consumer_or_market_noise']
+    if (any(term in subject for term in ('薬局', '児童養護施設', '無償提供', '寄贈'))
+            and extract_company(title) == '不明'
+            and not ('段ボール' in subject and 'デジタル印刷' in snippet[:900])):
         return False, ['local_community_story_without_target_manufacturer']
     if any(term in subject for term in ('gpt-', 'chatgpt')) and not any(term in subject for term in ('導入', '製造', '工場', '制御')):
         return False, ['general_ai_not_production_application']
@@ -401,6 +403,8 @@ def source_confidence(source_name: str, source_url: str, flags: Iterable[str]) -
 
 
 def article_fingerprint(item: dict[str, Any]) -> str:
+    if item.get('patent_number'):
+        return 'patent:' + item['patent_number']
     title = title_without_source(item.get("title", ""), item.get("source_name", ""))
     raw = "|".join((normalize_text(title), normalize_text(item.get("source_name", "")), item.get("date", "")))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -576,44 +580,14 @@ def parse_google_patents_payload(
     return results
 
 
-def fetch_google_patents(
-    *,
-    now: datetime | None = None,
-    max_age_days: int = PATENT_MAX_AGE_DAYS,
-    max_results: int = MAX_PATENTS_TOTAL,
-    session: Any = None,
-) -> list[dict[str, Any]]:
-    """Collect newest patent publications directly from Google Patents."""
-    if requests is None or BeautifulSoup is None:
-        raise RuntimeError("requests and beautifulsoup4 are required for patent collection")
-    client = session or requests.Session()
-    response = None
-    for attempt in range(3):
-        response = client.get(
-            "https://patents.google.com/xhr/query",
-            params={
-                "url": f"q={PATENT_SEARCH_QUERY}&country=JP&num=100&sort=new",
-                "exp": "",
-            },
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140 Safari/537.36",
-                "Accept": "application/json,text/plain,*/*",
-                "Accept-Language": "ja,en;q=0.8",
-                "Referer": "https://patents.google.com/",
-            },
-            timeout=HTTP_TIMEOUT_SECONDS,
-        )
-        if response.status_code != 503:
-            break
-        retry_after = response.headers.get("Retry-After")
-        delay = int(retry_after) if retry_after and retry_after.isdigit() else 3 * (attempt + 1)
-        time.sleep(delay)
-    if response is None:
-        raise RuntimeError("Google Patents returned no response")
-    response.raise_for_status()
-    return parse_google_patents_payload(
-        response.json(), now=now, max_age_days=max_age_days, max_results=max_results,
-    )
+def fetch_google_patents(*, now=None, existing=(), diagnostics=None,
+                         max_results=MAX_PATENTS_TOTAL, session=None):
+    """Return only current corporate disclosures with cross-checked detail pages."""
+    from company_patents import collect
+    rows, report = collect(now=now or utc_now(), existing=existing, limit=max_results, session=session)
+    if diagnostics is not None:
+        diagnostics['patent_review'] = report
+    return rows
 
 
 def _legacy_google_news_decode(article_id: str) -> str | None:
@@ -764,7 +738,15 @@ def fetch_article_details(url: str, *, session: Any = None, follow_original: boo
         for unwanted in soup(["script", "style", "nav", "footer", "aside", "form", "noscript"]):
             unwanted.decompose()
         preferred = None
-        if urlsplit(response.url).hostname == 'www.zuiko.co.jp':
+        if urlsplit(response.url).hostname == 'www.ishida.com':
+            preferred = soup.select_one('main.rt_bn_news_detail')
+        elif urlsplit(response.url).hostname == 'www.rengo.co.jp':
+            preferred = soup.select_one('main#main')
+        elif urlsplit(response.url).hostname == 'www.valmet.com':
+            preferred = soup.select_one('.l-s-main__content .wysiwyg')
+        elif urlsplit(response.url).hostname == 'www.sumibe.co.jp':
+            preferred = soup.select_one('#mainArea, main, #contents, .contents')
+        elif urlsplit(response.url).hostname == 'www.zuiko.co.jp':
             preferred = soup.select_one('.news_body')
         elif urlsplit(response.url).hostname == 'www.daio-paper.co.jp':
             preferred = soup.select_one('#article .post_content')
@@ -856,7 +838,12 @@ def prepare_official_item(item, *, fetch_details=True):
         category = '⑤'
     elif 'ペーパーふきん' in excerpt[:600] or 'ペーパータオル' in excerpt[:600]:
         category = '⑥'
-    if item['company'] == '瑞光':
+    application = equipment_section(title + ' ' + excerpt[:550])
+    if item['company'] == '瑞光' or application == 'machine':
+        category = '③'
+    elif application in {'packaging', 'palletizer'} or re.search('段ボールケース|包装用|包装PTP', title):
+        category = '④'
+    elif item['company'] == 'Valmet' and re.search(r'\b(pulp|paper mill)\b', title, re.I):
         category = '③'
     elif item['company'] in EQUIPMENT_COMPANIES and equipment_section(title + ' ' + item['company']):
         category = '③' if EQUIPMENT_COMPANIES[item['company']] == 'machine' else '④'
@@ -978,7 +965,12 @@ def fetch_google_news_rss(
         raw_summary = strip_html(entry.get("summary") or entry.get("description") or "")
         summary = title_without_source(raw_summary, source_name)
         relevant, flags = assess_relevance(title, summary, source_name, academic=academic)
-        if not relevant:
+        probe = (flags == ['no_industry_signal'] and group in {'machine', 'packaging', 'wet', 'tissue', 'palletizer'}
+                 and re.search(r'導入事例|採用事例|納入実績|設備更新|工場新設|case study|commissioning', title, re.I)
+                 and diagnostic.get('body_probes', 0) < 2)
+        if probe:
+            diagnostic['body_probes'] = diagnostic.get('body_probes', 0) + 1
+        elif not relevant:
             reason = flags[0] if flags else 'unknown'
             diagnostic['rejected'][reason] = diagnostic['rejected'].get(reason, 0) + 1
             continue
@@ -1014,6 +1006,7 @@ def fetch_google_news_rss(
             "discovery_query": query,
             "discovery_language": language,
             "discovery_group": group,
+            "free_review_only": bool(probe),
             "confidence": source_confidence(source_name, source_url, flags),
             "quality_flags": sorted(set(flags)),
         }
@@ -1029,8 +1022,14 @@ fetch_from_google_news_rss = fetch_google_news_rss
 
 
 def deduplicate(items: Iterable[dict[str, Any]], existing: Iterable[dict[str, Any]] = ()) -> list[dict[str, Any]]:
+    def identity(item):
+        # Older cached title fingerprints may collide for unrelated filings.
+        return (article_fingerprint(item) if item.get('patent_number')
+                else item.get('fingerprint') or article_fingerprint(item))
+
+    existing = list(existing)
     existing_urls = {canonicalize_url(item.get("url", "")) for item in existing if item.get("url")}
-    existing_fingerprints = {item.get("fingerprint") or article_fingerprint(item) for item in existing}
+    existing_fingerprints = {identity(item) for item in existing}
     chosen: dict[str, dict[str, Any]] = {}
     confidence_rank = {"低": 0, "中": 1, "高": 2}
 
@@ -1044,7 +1043,7 @@ def deduplicate(items: Iterable[dict[str, Any]], existing: Iterable[dict[str, An
 
     for item in items:
         url = canonicalize_url(item.get("url", ""))
-        fingerprint = item.get("fingerprint") or article_fingerprint(item)
+        fingerprint = identity(item)
         if (url and url in existing_urls) or fingerprint in existing_fingerprints:
             continue
         old_key = fingerprint
@@ -1053,6 +1052,8 @@ def deduplicate(items: Iterable[dict[str, Any]], existing: Iterable[dict[str, An
             if url and canonicalize_url(candidate.get('url', '')) == url:
                 old_key = candidate_key
                 break
+            if candidate.get('patent_number') or item.get('patent_number'):
+                continue  # Two same-day filings can have exactly the same title.
             if candidate.get("date") != item.get("date"):
                 continue
             candidate_title = normalize_text(title_without_source(candidate.get("title", ""), candidate.get("source_name", "")))
@@ -1096,7 +1097,7 @@ def collect_news(
         # Retention and discovery do not authorize spending the daily fetch
         # budget on months-old releases. Revisit only the recent search window.
         reference = (now or utc_now()).astimezone(JST).date()
-        official = [it for it in official if 0 <= (reference - datetime.fromisoformat(it['date']).date()).days <= 6]
+        official = deduplicate(it for it in official if 0 <= (reference - datetime.fromisoformat(it['date']).date()).days < 5)
         pending = [it for it in official if canonicalize_url(it['url']) not in cached]
         if enrich:
             with ThreadPoolExecutor(max_workers=5) as executor:
@@ -1175,8 +1176,11 @@ def collect_news(
 
     patent_rows: list[dict[str, Any]] = []
     try:
-        patent_rows = fetch_google_patents(now=now)
-        print(f"[PATENT] {len(patent_rows):2d} accepted from the direct domain query")
+        patent_rows = fetch_google_patents(now=now, existing=existing, diagnostics=diagnostics)
+        report = diagnostics.get('patent_review', {})
+        errors.extend('patents: ' + err for err in report.get('errors', []))
+        print(f"[PATENT] confirmed={len(patent_rows)} pending={len(report.get('pending', []))} "
+              f"outside daily window={len(report.get('watch_only', []))}")
     except Exception as exc:
         message = f"Google Patents direct query: {exc}"
         errors.append(message)
@@ -1257,12 +1261,17 @@ def main() -> int:
         checked = enrich_items(pending, limit=len(pending))
         pending_ids = {id(row) for row in pending}
         regular = [row for row in regular if id(row) not in pending_ids] + checked
+    vault_path = os.path.join(os.path.dirname(data_path), 'permanent_vault.json')
+    vault = []
+    if os.path.isfile(vault_path):
+        with open(vault_path, encoding='utf-8') as handle:
+            vault = json.load(handle)
     fresh, errors = collect_news(
         query_limit=args.query_limit,
         max_items=args.max_items,
         enrich=not args.no_enrich,
         enrich_limit=args.enrich_limit,
-        existing=regular + patents,
+        existing=regular + patents + vault,
         diagnostics=diagnostics,
     )
     # Upgrade legacy/unverified copies rather than letting them suppress a
@@ -1290,6 +1299,12 @@ def main() -> int:
         print("Dry run: data/news_data.json was not modified.")
         return 0 if fresh or not errors else 1
 
+    if 'patent_review' in diagnostics:
+        review = diagnostics.pop('patent_review')
+        with open(os.path.join(os.path.dirname(data_path), 'patent_review.json'), 'w', encoding='utf-8') as handle:
+            json.dump(review, handle, ensure_ascii=False, indent=2)
+        diagnostics['patents'] = {k: len(review[k]) for k in ('confirmed', 'pending', 'watch_only')}
+        diagnostics['patents']['complete'] = review['complete']
     if errors and not fresh:
         print("All usable feed results failed; existing data was left unchanged.")
         return 1

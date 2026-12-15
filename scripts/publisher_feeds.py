@@ -10,6 +10,12 @@ import requests
 import feedparser
 from news_dates import parse_date
 
+TRADE_FEEDS = {
+    'TissueMag': ('https://www.tissuemag.com/feed/', 'tissue', 'en'),
+    'Tissue Online North America': ('https://tissueonlinenorthamerica.com/feed/', 'tissue', 'en'),
+    'プリント＆プロモーション': ('https://p-prom.com/category/package/feed/', 'packaging', 'ja'),
+}
+
 PUBLISHER_FEEDS = [
     ('Automation News', 'https://www.automation-news.jp/wp-json/wp/v2/posts?per_page=100&orderby=date&order=desc', 'equipment', 'ja'),
     ('PR TIMES', 'https://prtimes.jp/index.rdf', 'general', 'ja'),
@@ -27,7 +33,7 @@ PUBLISHER_FEEDS = [
     ('PR TIMES 丸富製紙', 'https://prtimes.jp/companyrdf.php?company_id=20832', 'tissue', 'ja'),
     ('PR TIMES レック', 'https://prtimes.jp/companyrdf.php?company_id=173565', 'wet', 'ja'),
     ('PR TIMES カミ商事', 'https://prtimes.jp/companyrdf.php?company_id=186260', 'tissue', 'ja'),
-]
+] + [(name, *config) for name, config in TRADE_FEEDS.items()]
 
 
 def discovery_timestamp(entry, parse_published_at):
@@ -80,7 +86,10 @@ def collect_publisher_feeds(*, now=None, get=None, sources=None):
                 health['recent_7_days'] += 1
                 title, snippet = strip_html(entry.get('title','')), strip_html(entry.get('summary',''))
                 relevant, flags = assess_relevance(title, snippet, name)
-                if not relevant or not entry.get('link'):
+                # Trade feeds are discovery leads. Recheck the publisher page
+                # before ranking; a feed's timestamp cannot establish freshness.
+                probe = name in TRADE_FEEDS and flags == ['no_industry_signal']
+                if (not relevant and not probe) or not entry.get('link'):
                     health['rejected_scope'] += 1
                     continue
                 cat, cat_name = map_category(title)
@@ -90,6 +99,7 @@ def collect_publisher_feeds(*, now=None, get=None, sources=None):
                     discovery_timestamp_source=timestamp_source,
                     source_name=name, source_url=url, source_kind='publisher_feed',
                     discovery_provider='Publisher RSS', discovery_group=group, discovery_language=language,
+                    free_review_only=name in TRADE_FEEDS,
                     category_id=cat, category_name=cat_name, company=extract_company(title+' '+snippet),
                     confidence='中', quality_flags=flags, permanent_record=False)
                 item['fingerprint']=article_fingerprint(item)
